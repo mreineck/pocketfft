@@ -1,12 +1,18 @@
 /*
 This file is part of pocketfft.
 
-Copyright (C) 2010-2021 Max-Planck-Society
+Copyright (C) 2010-2024 Max-Planck-Society
 Copyright (C) 2019-2020 Peter Bell
 
 For the odd-sized DCT-IV transforms:
   Copyright (C) 2003, 2007-14 Matteo Frigo
   Copyright (C) 2003, 2007-14 Massachusetts Institute of Technology
+
+For the prev_good_size search:
+  Copyright (C) 2024 Tan Ping Liang, Peter Bell
+
+For the safeguards against integer overflow in good_size search:
+  Copyright (C) 2024 Cris Luengo
 
 Authors: Martin Reinecke, Peter Bell
 
@@ -43,8 +49,12 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #error This file is C++ and requires a C++ compiler.
 #endif
 
-#if !(__cplusplus >= 201103L || _MSVC_LANG+0L >= 201103L)
+#if !(__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
 #error This file requires at least C++11 support.
+#endif
+
+#ifndef POCKETFFT_NAMESPACE
+#define POCKETFFT_NAMESPACE pocketfft
 #endif
 
 #ifndef POCKETFFT_CACHE_SIZE
@@ -53,14 +63,34 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <cmath>
 #include <cstdlib>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
 #include <stdexcept>
 #include <memory>
 #include <vector>
 #include <complex>
 #include <algorithm>
+#include <limits>
 #if POCKETFFT_CACHE_SIZE!=0
 #include <array>
 #include <mutex>
+#endif
+
+#ifdef POCKETFFT_NO_EXCEPTIONS
+#  include <cstdio>
+  namespace POCKETFFT_NAMESPACE {
+  namespace detail {
+  [[noreturn]] inline void handle_fatal_error(const std::exception & e)
+    {
+    std::fprintf(stderr, "pocketfft: %s\n", e.what());
+    std::abort();
+    }
+  }
+  }
+#  define POCKETFFT_THROW(exception) POCKETFFT_NAMESPACE::detail::handle_fatal_error(exception)
+#else
+#  define POCKETFFT_THROW(exception) throw exception
 #endif
 
 #ifndef POCKETFFT_NO_MULTITHREADING
@@ -88,7 +118,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #define POCKETFFT_RESTRICT
 #endif
 
-namespace pocketfft {
+namespace POCKETFFT_NAMESPACE {
 
 namespace detail {
 using std::size_t;
@@ -144,17 +174,39 @@ template<> struct VLEN<double> { static constexpr size_t val=2; };
 #elif (defined(__ARM_NEON__) || defined(__ARM_NEON))
 template<> struct VLEN<float> { static constexpr size_t val=4; };
 template<> struct VLEN<double> { static constexpr size_t val=2; };
+#elif (defined(__riscv_vector) || defined(__riscv_v_intrinsic))
+template<> struct VLEN<float> { static constexpr size_t val=8; };
+template<> struct VLEN<double> { static constexpr size_t val=4; };
 #else
 #define POCKETFFT_NO_VECTORS
 #endif
 #endif
 
-#if __cplusplus >= 201703L
+// std::aligned_alloc is a bit cursed ... it doesn't exist on MacOS < 10.15
+// and in musl, and other OSes seem to have even more peculiarities.
+// Let's unconditionally work around it for now.
+#if defined(POCKETFFT_USE_POSIX_MEMALIGN) && (defined(__APPLE__) || defined(__unix__))
+// Use posix_memalign on POSIX systems when explicitly enabled.
+// The portable aligned_alloc below stores metadata at ptr[-1], which conflicts
+// with ASAN's heap redzone and causes intermittent bus errors.
+inline void *aligned_alloc(size_t align, size_t size)
+  {
+  align = std::max(align, sizeof(void*)); // posix_memalign requires align >= sizeof(void*)
+  void *ptr = nullptr;
+  if (posix_memalign(&ptr, align, size) != 0)
+    POCKETFFT_THROW(std::bad_alloc());
+  return ptr;
+  }
+inline void aligned_dealloc(void *ptr)
+    { free(ptr); }
+#else
+# if 0
+//#if (__cplusplus >= 201703L) && (!defined(__MINGW32__)) && (!defined(_MSC_VER)) && (__MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_X_VERSION_10_15)
 inline void *aligned_alloc(size_t align, size_t size)
   {
   // aligned_alloc() requires that the requested size is a multiple of "align"
   void *ptr = ::aligned_alloc(align,(size+align-1)&(~(align-1)));
-  if (!ptr) throw std::bad_alloc();
+  if (!ptr) POCKETFFT_THROW(std::bad_alloc());
   return ptr;
   }
 inline void aligned_dealloc(void *ptr)
@@ -164,7 +216,7 @@ inline void *aligned_alloc(size_t align, size_t size)
   {
   align = std::max(align, alignof(max_align_t));
   void *ptr = malloc(size+align);
-  if (!ptr) throw std::bad_alloc();
+  if (!ptr) POCKETFFT_THROW(std::bad_alloc());
   void *res = reinterpret_cast<void *>
     ((reinterpret_cast<uintptr_t>(ptr) & ~(uintptr_t(align-1))) + uintptr_t(align));
   (reinterpret_cast<void**>(res))[-1] = ptr;
@@ -172,6 +224,7 @@ inline void *aligned_alloc(size_t align, size_t size)
   }
 inline void aligned_dealloc(void *ptr)
   { if (ptr) free((reinterpret_cast<void**>(ptr))[-1]); }
+# endif
 #endif
 
 template<typename T> class arr
@@ -185,7 +238,7 @@ template<typename T> class arr
       {
       if (num==0) return nullptr;
       void *res = malloc(num*sizeof(T));
-      if (!res) throw std::bad_alloc();
+      if (!res) POCKETFFT_THROW(std::bad_alloc());
       return reinterpret_cast<T *>(res);
       }
     static void dealloc(T *ptr)
@@ -202,9 +255,9 @@ template<typename T> class arr
 #endif
 
   public:
-    arr() : p(0), sz(0) {}
-    arr(size_t n) : p(ralloc(n)), sz(n) {}
-    arr(arr &&other)
+    arr() : p(nullptr), sz(0) {}
+    explicit arr(size_t n) : p(ralloc(n)), sz(n) {}
+    arr(arr &&other) noexcept
       : p(other.p), sz(other.sz)
       { other.p=nullptr; other.sz=0; }
     ~arr() { dealloc(p); }
@@ -228,7 +281,7 @@ template<typename T> class arr
 
 template<typename T> struct cmplx {
   T r, i;
-  cmplx() {}
+  cmplx() = default;
   cmplx(T r_, T i_) : r(r_), i(i_) {}
   void Set(T r_, T i_) { r=r_; i=i_; }
   void Set(T r_) { r=r_; i=T(0); }
@@ -331,7 +384,7 @@ template<typename T> class sincos_2pibyn
       }
 
   public:
-    POCKETFFT_NOINLINE sincos_2pibyn(size_t n)
+    POCKETFFT_NOINLINE explicit sincos_2pibyn(size_t n)
       : N(n)
       {
       constexpr auto pi = 3.141592653589793238462643383279502884197L;
@@ -394,17 +447,33 @@ struct util // hack to avoid duplicate symbols
     return result*double(ni);
     }
 
-  /* returns the smallest composite of 2, 3, 5, 7 and 11 which is >= n */
-  static POCKETFFT_NOINLINE size_t good_size_cmplx(size_t n)
+  /* inner workings of good_size_cmplx() */
+  template<typename UIntT>
+  static POCKETFFT_NOINLINE UIntT good_size_cmplx_typed(UIntT n)
     {
+    static_assert(std::numeric_limits<UIntT>::is_integer && (!std::numeric_limits<UIntT>::is_signed),
+      "type must be unsigned integer");
     if (n<=12) return n;
+    if (n>std::numeric_limits<UIntT>::max()/11/2)
+      {
+      // The algorithm below doesn't work for this value, the multiplication can overflow.
+      if (sizeof(UIntT)<sizeof(std::uint64_t))
+        {
+        // We can try using this algorithm with 64-bit integers:
+        auto res = good_size_cmplx_typed<std::uint64_t>(n);
+        if (res<=std::numeric_limits<UIntT>::max())
+          return static_cast<UIntT>(res);
+        }
+      // Otherwise, this size is ridiculously large, people shouldn't be computing FFTs this large.
+      POCKETFFT_THROW(std::runtime_error("FFT size is too large."));
+      }
 
-    size_t bestfac=2*n;
-    for (size_t f11=1; f11<bestfac; f11*=11)
-      for (size_t f117=f11; f117<bestfac; f117*=7)
-        for (size_t f1175=f117; f1175<bestfac; f1175*=5)
+    UIntT bestfac=2*n;
+    for (UIntT f11=1; f11<bestfac; f11*=11)
+      for (UIntT f117=f11; f117<bestfac; f117*=7)
+        for (UIntT f1175=f117; f1175<bestfac; f1175*=5)
           {
-          size_t x=f1175;
+          UIntT x=f1175;
           while (x<n) x*=2;
           for (;;)
             {
@@ -422,16 +491,46 @@ struct util // hack to avoid duplicate symbols
           }
     return bestfac;
     }
-
-  /* returns the smallest composite of 2, 3, 5 which is >= n */
-  static POCKETFFT_NOINLINE size_t good_size_real(size_t n)
+  /* returns the smallest composite of 2, 3, 5, 7 and 11 which is >= n */
+  static POCKETFFT_NOINLINE size_t good_size_cmplx(size_t n)
     {
-    if (n<=6) return n;
+    return good_size_cmplx_typed(n);
+    }
+  /* returns the smallest composite of 2, 3, 5, 7 and 11 which is >= n
+     and a multiple of required_factor. */
+  static POCKETFFT_NOINLINE size_t good_size_cmplx(size_t n,
+    size_t required_factor)
+    {
+    if (required_factor<1)
+      POCKETFFT_THROW(std::runtime_error("required factor must not be 0"));
+    return good_size_cmplx((n+required_factor-1)/required_factor) * required_factor;
+    }
 
-    size_t bestfac=2*n;
-    for (size_t f5=1; f5<bestfac; f5*=5)
+  /* inner workings of good_size_real() */
+  template<typename UIntT>
+  static POCKETFFT_NOINLINE UIntT good_size_real_typed(UIntT n)
+    {
+    static_assert(std::numeric_limits<UIntT>::is_integer && (!std::numeric_limits<UIntT>::is_signed),
+      "type must be unsigned integer");
+    if (n<=6) return n;
+    if (n>std::numeric_limits<UIntT>::max()/5/2)
+    {
+      // The algorithm below doesn't work for this value, the multiplication can overflow.
+      if (sizeof(UIntT)<sizeof(std::uint64_t))
+        {
+        // We can try using this algorithm with 64-bit integers:
+        std::uint64_t res = good_size_real_typed<std::uint64_t>(n);
+        if (res<=std::numeric_limits<UIntT>::max())
+          return static_cast<UIntT>(res);
+        }
+      // Otherwise, this size is ridiculously large, people shouldn't be computing FFTs this large.
+      POCKETFFT_THROW(std::runtime_error("FFT size is too large."));
+    }
+
+    UIntT bestfac=2*n;
+    for (UIntT f5=1; f5<bestfac; f5*=5)
       {
-      size_t x = f5;
+      UIntT x = f5;
       while (x<n) x *= 2;
       for (;;)
         {
@@ -449,6 +548,110 @@ struct util // hack to avoid duplicate symbols
       }
     return bestfac;
     }
+  /* returns the smallest composite of 2, 3, 5 which is >= n */
+  static POCKETFFT_NOINLINE size_t good_size_real(size_t n)
+    {
+    return good_size_real_typed(n);
+    }
+  /* returns the smallest composite of 2, 3, 5 which is >= n
+     and a multiple of required_factor. */
+  static POCKETFFT_NOINLINE size_t good_size_real(size_t n,
+    size_t required_factor)
+    {
+    if (required_factor<1)
+      POCKETFFT_THROW(std::runtime_error("required factor must not be 0"));
+    return good_size_real((n+required_factor-1)/required_factor) * required_factor;
+    }
+
+  /* inner workings of prev_good_size_cmplx() */
+  template<typename UIntT>
+  static POCKETFFT_NOINLINE UIntT prev_good_size_cmplx_typed(UIntT n)
+    {
+    static_assert(std::numeric_limits<UIntT>::is_integer && (!std::numeric_limits<UIntT>::is_signed),
+      "type must be unsigned integer");
+    if (n<=12) return n;
+    if (n>std::numeric_limits<UIntT>::max()/11)
+    {
+      // The algorithm below doesn't work for this value, the multiplication can overflow.
+      if (sizeof(UIntT)<sizeof(std::uint64_t))
+      {
+        // We can try using this algorithm with 64-bit integers:
+        auto res = prev_good_size_cmplx_typed<std::uint64_t>(n);
+        if (res<=std::numeric_limits<UIntT>::max())
+          return static_cast<UIntT>(res);
+      }
+      // Otherwise, this size is ridiculously large, people shouldn't be computing FFTs this large.
+      POCKETFFT_THROW(std::runtime_error("FFT size is too large."));
+    }
+
+    UIntT bestfound = 1;
+    for (UIntT f11 = 1;f11 <= n; f11 *= 11)
+      for (UIntT f117 = f11; f117 <= n; f117 *= 7)
+        for (UIntT f1175 = f117; f1175 <= n; f1175 *= 5)
+          {
+          UIntT x = f1175;
+          while (x*2 <= n) x *= 2;
+          if (x > bestfound) bestfound = x;
+          while (true)
+            {
+            if (x * 3 <= n) x *= 3;
+            else if (x % 2 == 0) x /= 2;
+            else break;
+
+            if (x > bestfound) bestfound = x;
+            }
+          }
+    return bestfound;
+    }
+  /* returns the largest composite of 2, 3, 5, 7 and 11 which is <= n */
+  static POCKETFFT_NOINLINE size_t prev_good_size_cmplx(size_t n)
+    {
+    return prev_good_size_cmplx_typed(n);
+    }
+
+  /* inner workings of prev_good_size_real() */
+  template<typename UIntT>
+  static POCKETFFT_NOINLINE UIntT prev_good_size_real_typed(UIntT n)
+    {
+    static_assert(std::numeric_limits<UIntT>::is_integer && (!std::numeric_limits<UIntT>::is_signed),
+      "type must be unsigned integer");
+    if (n<=6) return n;
+    if (n>std::numeric_limits<UIntT>::max()/5)
+    {
+      // The algorithm below doesn't work for this value, the multiplication can overflow.
+      if (sizeof(UIntT)<sizeof(std::uint64_t))
+      {
+        // We can try using this algorithm with 64-bit integers:
+        auto res = prev_good_size_real_typed<std::uint64_t>(n);
+        if (res<=std::numeric_limits<UIntT>::max())
+          return static_cast<UIntT>(res);
+      }
+      // Otherwise, this size is ridiculously large, people shouldn't be computing FFTs this large.
+      POCKETFFT_THROW(std::runtime_error("FFT size is too large."));
+    }
+
+    UIntT bestfound = 1;
+    for (UIntT f5 = 1; f5 <= n; f5 *= 5)
+      {
+      UIntT x = f5;
+      while (x*2 <= n) x *= 2;
+      if (x > bestfound) bestfound = x;
+      while (true)
+        {
+        if (x * 3 <= n) x *= 3;
+        else if (x % 2 == 0) x /= 2;
+        else break;
+
+        if (x > bestfound) bestfound = x;
+        }
+      }
+    return bestfound;
+    }
+  /* returns the largest composite of 2, 3, 5 which is <= n */
+  static POCKETFFT_NOINLINE size_t prev_good_size_real(size_t n)
+    {
+    return prev_good_size_real_typed(n);
+    }
 
   static size_t prod(const shape_t &shape)
     {
@@ -462,11 +665,11 @@ struct util // hack to avoid duplicate symbols
     const stride_t &stride_in, const stride_t &stride_out, bool inplace)
     {
     auto ndim = shape.size();
-    if (ndim<1) throw std::runtime_error("ndim must be >= 1");
+    if (ndim<1) POCKETFFT_THROW(std::runtime_error("ndim must be >= 1"));
     if ((stride_in.size()!=ndim) || (stride_out.size()!=ndim))
-      throw std::runtime_error("stride dimension mismatch");
+      POCKETFFT_THROW(std::runtime_error("stride dimension mismatch"));
     if (inplace && (stride_in!=stride_out))
-      throw std::runtime_error("stride mismatch");
+      POCKETFFT_THROW(std::runtime_error("stride mismatch"));
     }
 
   static POCKETFFT_NOINLINE void sanity_check(const shape_t &shape,
@@ -478,8 +681,8 @@ struct util // hack to avoid duplicate symbols
     shape_t tmp(ndim,0);
     for (auto ax : axes)
       {
-      if (ax>=ndim) throw std::invalid_argument("bad axis number");
-      if (++tmp[ax]>1) throw std::invalid_argument("axis specified repeatedly");
+      if (ax>=ndim) POCKETFFT_THROW(std::invalid_argument("bad axis number"));
+      if (++tmp[ax]>1) POCKETFFT_THROW(std::invalid_argument("axis specified repeatedly"));
       }
     }
 
@@ -488,7 +691,7 @@ struct util // hack to avoid duplicate symbols
     size_t axis)
     {
     sanity_check(shape, stride_in, stride_out, inplace);
-    if (axis>=shape.size()) throw std::invalid_argument("bad axis number");
+    if (axis>=shape.size()) POCKETFFT_THROW(std::invalid_argument("bad axis number"));
     }
 
 #ifdef POCKETFFT_NO_MULTITHREADING
@@ -531,7 +734,7 @@ class latch
     using lock_t = std::unique_lock<std::mutex>;
 
   public:
-    latch(size_t n): num_left_(n) {}
+    explicit latch(size_t n): num_left_(n) {}
 
     void count_down()
       {
@@ -586,7 +789,7 @@ template <typename T> struct aligned_allocator
   {
   using value_type = T;
   template <class U>
-  aligned_allocator(const aligned_allocator<U>&) {}
+  explicit aligned_allocator(const aligned_allocator<U>&) {}
   aligned_allocator() = default;
 
   T *allocate(size_t n)
@@ -616,14 +819,14 @@ class thread_pool
         std::atomic<size_t> &unscheduled_tasks,
         concurrent_queue<std::function<void()>> &overflow_work)
         {
-        using lock_t = std::unique_lock<std::mutex>;
+        using lock_t_inner = std::unique_lock<std::mutex>;
         bool expect_work = true;
         while (!shutdown_flag || expect_work)
           {
           std::function<void()> local_work;
           if (expect_work || unscheduled_tasks == 0)
             {
-            lock_t lock(mut);
+            lock_t_inner lock(mut);
             // Wait until there is work to be executed
             work_ready.wait(lock, [&]{ return (work || shutdown_flag); });
             local_work.swap(work);
@@ -671,33 +874,37 @@ class thread_pool
       size_t nthreads=workers_.size();
       for (size_t i=0; i<nthreads; ++i)
         {
+#ifndef POCKETFFT_NO_EXCEPTIONS
         try
           {
-          auto *worker = &workers_[i];
-          worker->busy_flag.clear();
-          worker->work = nullptr;
-          worker->thread = std::thread([worker, this]
+#endif
+          auto *worker_i = &workers_[i];
+          worker_i->busy_flag.clear();
+          worker_i->work = nullptr;
+          worker_i->thread = std::thread([worker_i, this]
             {
-            worker->worker_main(shutdown_, unscheduled_tasks_, overflow_work_);
+            worker_i->worker_main(shutdown_, unscheduled_tasks_, overflow_work_);
             });
+#ifndef POCKETFFT_NO_EXCEPTIONS
           }
         catch (...)
           {
           shutdown_locked();
           throw;
           }
+#endif
         }
       }
 
     void shutdown_locked()
       {
       shutdown_ = true;
-      for (auto &worker : workers_)
-        worker.work_ready.notify_all();
+      for (auto &worker_i : workers_)
+        worker_i.work_ready.notify_all();
 
-      for (auto &worker : workers_)
-        if (worker.thread.joinable())
-          worker.thread.join();
+      for (auto &worker_i : workers_)
+        if (worker_i.thread.joinable())
+          worker_i.thread.join();
       }
 
   public:
@@ -713,20 +920,20 @@ class thread_pool
       {
       lock_t lock(mut_);
       if (shutdown_)
-        throw std::runtime_error("Work item submitted after shutdown");
+        POCKETFFT_THROW(std::runtime_error("Work item submitted after shutdown"));
 
       ++unscheduled_tasks_;
 
       // First check for any idle workers and wake those
-      for (auto &worker : workers_)
-        if (!worker.busy_flag.test_and_set())
+      for (auto &worker_i : workers_)
+        if (!worker_i.busy_flag.test_and_set())
           {
           --unscheduled_tasks_;
           {
-          lock_t lock(worker.mut);
-          worker.work = std::move(work);
+          lock_t lock_inner(worker_i.mut);
+          worker_i.work = std::move(work);
           }
-          worker.work_ready.notify_one();
+          worker_i.work_ready.notify_one();
           return;
           }
 
@@ -777,24 +984,39 @@ void thread_map(size_t nthreads, Func f)
 
   auto & pool = get_pool();
   latch counter(nthreads);
+#ifndef POCKETFFT_NO_EXCEPTIONS
   std::exception_ptr ex;
   std::mutex ex_mut;
+#endif
   for (size_t i=0; i<nthreads; ++i)
     {
     pool.submit(
-      [&f, &counter, &ex, &ex_mut, i, nthreads] {
-      try { f(i, nthreads); }
+      [&f, &counter, 
+#ifndef POCKETFFT_NO_EXCEPTIONS
+       &ex, &ex_mut, 
+#endif
+       i, nthreads] {
+#ifndef POCKETFFT_NO_EXCEPTIONS
+      try
+        {
+#endif
+        f(i, nthreads); 
+#ifndef POCKETFFT_NO_EXCEPTIONS
+        }
       catch (...)
         {
         std::lock_guard<std::mutex> lock(ex_mut);
         ex = std::current_exception();
         }
+#endif
       counter.count_down();
       });
     }
   counter.wait();
+#ifndef POCKETFFT_NO_EXCEPTIONS
   if (ex)
     std::rethrow_exception(ex);
+#endif
   }
 
 #endif
@@ -973,7 +1195,7 @@ template<bool fwd, typename T> void pass4 (size_t ido, size_t l1,
 
 #define POCKETFFT_PARTSTEP5b(u1,u2,twar,twbr,twai,twbi) \
         { \
-        T ca,cb,da,db; \
+        T ca,cb; \
         ca.r=t0.r+twar*t1.r+twbr*t2.r; \
         ca.i=t0.i+twar*t1.i+twbr*t2.i; \
         cb.i=twai*t4.r twbi*t3.r; \
@@ -1516,10 +1738,10 @@ template<bool fwd, typename T> void pass_all(T c[], T0 fct) const
       }
 
   public:
-    POCKETFFT_NOINLINE cfftp(size_t length_)
+    POCKETFFT_NOINLINE explicit cfftp(size_t length_)
       : length(length_)
       {
-      if (length==0) throw std::runtime_error("zero-length FFT requested");
+      if (length==0) POCKETFFT_THROW(std::runtime_error("zero-length FFT requested"));
       if (length==1) return;
       factorize();
       mem.resize(twsize());
@@ -2325,10 +2547,10 @@ template<typename T> void radbg(size_t ido, size_t ip, size_t l1,
       }
 
   public:
-    POCKETFFT_NOINLINE rfftp(size_t length_)
+    POCKETFFT_NOINLINE explicit rfftp(size_t length_)
       : length(length_)
       {
-      if (length==0) throw std::runtime_error("zero-length FFT requested");
+      if (length==0) POCKETFFT_THROW(std::runtime_error("zero-length FFT requested"));
       if (length==1) return;
       factorize();
       mem.resize(twsize());
@@ -2380,7 +2602,7 @@ template<typename T0> class fftblue
       }
 
   public:
-    POCKETFFT_NOINLINE fftblue(size_t length)
+    POCKETFFT_NOINLINE explicit fftblue(size_t length)
       : n(length), n2(util::good_size_cmplx(n*2-1)), plan(n2), mem(n+n2/2+1),
         bk(mem.data()), bkf(mem.data()+n)
       {
@@ -2450,10 +2672,10 @@ template<typename T0> class pocketfft_c
     size_t len;
 
   public:
-    POCKETFFT_NOINLINE pocketfft_c(size_t length)
+    POCKETFFT_NOINLINE explicit pocketfft_c(size_t length)
       : len(length)
       {
-      if (length==0) throw std::runtime_error("zero-length FFT requested");
+      if (length==0) POCKETFFT_THROW(std::runtime_error("zero-length FFT requested"));
       size_t tmp = (length<50) ? 0 : util::largest_prime_factor(length);
       if (tmp*tmp <= length)
         {
@@ -2487,10 +2709,10 @@ template<typename T0> class pocketfft_r
     size_t len;
 
   public:
-    POCKETFFT_NOINLINE pocketfft_r(size_t length)
+    POCKETFFT_NOINLINE explicit pocketfft_r(size_t length)
       : len(length)
       {
-      if (length==0) throw std::runtime_error("zero-length FFT requested");
+      if (length==0) POCKETFFT_THROW(std::runtime_error("zero-length FFT requested"));
       size_t tmp = (length<50) ? 0 : util::largest_prime_factor(length);
       if (tmp*tmp <= length)
         {
@@ -2523,7 +2745,7 @@ template<typename T0> class T_dct1
     pocketfft_r<T0> fftplan;
 
   public:
-    POCKETFFT_NOINLINE T_dct1(size_t length)
+    POCKETFFT_NOINLINE explicit T_dct1(size_t length)
       : fftplan(2*(length-1)) {}
 
     template<typename T> POCKETFFT_NOINLINE void exec(T c[], T0 fct, bool ortho,
@@ -2554,7 +2776,7 @@ template<typename T0> class T_dst1
     pocketfft_r<T0> fftplan;
 
   public:
-    POCKETFFT_NOINLINE T_dst1(size_t length)
+    POCKETFFT_NOINLINE explicit T_dst1(size_t length)
       : fftplan(2*(length+1)) {}
 
     template<typename T> POCKETFFT_NOINLINE void exec(T c[], T0 fct,
@@ -2580,7 +2802,7 @@ template<typename T0> class T_dcst23
     std::vector<T0> twiddle;
 
   public:
-    POCKETFFT_NOINLINE T_dcst23(size_t length)
+    POCKETFFT_NOINLINE explicit T_dcst23(size_t length)
       : fftplan(length), twiddle(length)
       {
       sincos_2pibyn<T0> tw(4*length);
@@ -2615,11 +2837,13 @@ template<typename T0> class T_dcst23
         if (!cosine)
           for (size_t k=0, kc=N-1; k<kc; ++k, --kc)
             std::swap(c[k], c[kc]);
-        if (ortho) c[0]*=sqrt2*T0(0.5);
+        if (ortho)
+          cosine ? c[0]*=sqrt2*T0(0.5) : c[N-1]*=sqrt2*T0(0.5);
         }
       else
         {
-        if (ortho) c[0]*=sqrt2;
+        if (ortho)
+          cosine ? c[0]*=sqrt2 : c[N-1]*=sqrt2;
         if (!cosine)
           for (size_t k=0, kc=N-1; k<NS2; ++k, --kc)
             std::swap(c[k], c[kc]);
@@ -2652,7 +2876,7 @@ template<typename T0> class T_dcst4
     arr<cmplx<T0>> C2;
 
   public:
-    POCKETFFT_NOINLINE T_dcst4(size_t length)
+    POCKETFFT_NOINLINE explicit T_dcst4(size_t length)
       : N(length),
         fft((N&1) ? nullptr : new pocketfft_c<T0>(N/2)),
         rfft((N&1)? new pocketfft_r<T0>(N) : nullptr),
@@ -2808,8 +3032,8 @@ class arr_info
     stride_t str;
 
   public:
-    arr_info(const shape_t &shape_, const stride_t &stride_)
-      : shp(shape_), str(stride_) {}
+    arr_info(shape_t shape_, stride_t stride_)
+      : shp(std::move(shape_)), str(std::move(stride_)) {}
     size_t ndim() const { return shp.size(); }
     size_t size() const { return util::prod(shp); }
     const shape_t &shape() const { return shp; }
@@ -2873,8 +3097,8 @@ template<size_t N> class multi_iter
         idim(idim_), rem(iarr.size()/iarr.shape(idim))
       {
       if (nshares==1) return;
-      if (nshares==0) throw std::runtime_error("can't run with zero threads");
-      if (myshare>=nshares) throw std::runtime_error("impossible share requested");
+      if (nshares==0) POCKETFFT_THROW(std::runtime_error("can't run with zero threads"));
+      if (myshare>=nshares) POCKETFFT_THROW(std::runtime_error("impossible share requested"));
       size_t nbase = rem/nshares;
       size_t additional = rem%nshares;
       size_t lo = myshare*nbase + ((myshare<additional) ? myshare : additional);
@@ -2896,7 +3120,7 @@ template<size_t N> class multi_iter
       }
     void advance(size_t n)
       {
-      if (rem<n) throw std::runtime_error("underrun");
+      if (rem<n) POCKETFFT_THROW(std::runtime_error("underrun"));
       for (size_t i=0; i<n; ++i)
         {
         p_i[i] = p_ii;
@@ -2925,7 +3149,7 @@ class simple_iter
     size_t rem;
 
   public:
-    simple_iter(const arr_info &arr_)
+    explicit simple_iter(const arr_info &arr_)
       : pos(arr_.ndim(), 0), arr(arr_), p(0), rem(arr_.size()) {}
     void advance()
       {
@@ -3189,6 +3413,37 @@ template <typename T, size_t vlen> void copy_hartley(const multi_iter<vlen> &it,
     dst[it.oofs(i1)] = src[i];
   }
 
+template <typename T, size_t vlen> void copy_FHT(const multi_iter<vlen> &it,
+  const vtype_t<T> *POCKETFFT_RESTRICT src, ndarr<T> &dst)
+  {
+  for (size_t j=0; j<vlen; ++j)
+    dst[it.oofs(j,0)] = src[0][j];
+  size_t i=1, i1=1, i2=it.length_out()-1;
+  for (i=1; i<it.length_out()-1; i+=2, ++i1, --i2)
+    for (size_t j=0; j<vlen; ++j)
+      {
+        dst[it.oofs(j,i1)] = src[i][j]-src[i+1][j];
+        dst[it.oofs(j,i2)] = src[i][j]+src[i+1][j];
+      }
+  if (i<it.length_out())
+    for (size_t j=0; j<vlen; ++j)
+      dst[it.oofs(j,i1)] = src[i][j];
+  }
+
+template <typename T, size_t vlen> void copy_FHT(const multi_iter<vlen> &it,
+  const T *POCKETFFT_RESTRICT src, ndarr<T> &dst)
+  {
+  dst[it.oofs(0)] = src[0];
+  size_t i=1, i1=1, i2=it.length_out()-1;
+  for (i=1; i<it.length_out()-1; i+=2, ++i1, --i2)
+    {
+    dst[it.oofs(i1)] = src[i]-src[i+1];
+    dst[it.oofs(i2)] = src[i]+src[i+1];
+    }
+  if (i<it.length_out())
+    dst[it.oofs(i1)] = src[i];
+  }
+
 struct ExecHartley
   {
   template <typename T0, typename T, size_t vlen> void operator () (
@@ -3198,6 +3453,17 @@ struct ExecHartley
     copy_input(it, in, buf);
     plan.exec(buf, fct, true);
     copy_hartley(it, buf, out);
+    }
+  };
+struct ExecFHT
+  {
+  template <typename T0, typename T, size_t vlen> void operator () (
+    const multi_iter<vlen> &it, const cndarr<T0> &in, ndarr<T0> &out,
+    T * buf, const pocketfft_r<T0> &plan, T0 fct) const
+    {
+    copy_input(it, in, buf);
+    plan.exec(buf, fct, true);
+    copy_FHT(it, buf, out);
     }
   };
 
@@ -3380,7 +3646,7 @@ template<typename T> void dct(const shape_t &shape,
   const stride_t &stride_in, const stride_t &stride_out, const shape_t &axes,
   int type, const T *data_in, T *data_out, T fct, bool ortho, size_t nthreads=1)
   {
-  if ((type<1) || (type>4)) throw std::invalid_argument("invalid DCT type");
+  if ((type<1) || (type>4)) POCKETFFT_THROW(std::invalid_argument("invalid DCT type"));
   if (util::prod(shape)==0) return;
   util::sanity_check(shape, stride_in, stride_out, data_in==data_out, axes);
   cndarr<T> ain(data_in, shape, stride_in);
@@ -3398,7 +3664,7 @@ template<typename T> void dst(const shape_t &shape,
   const stride_t &stride_in, const stride_t &stride_out, const shape_t &axes,
   int type, const T *data_in, T *data_out, T fct, bool ortho, size_t nthreads=1)
   {
-  if ((type<1) || (type>4)) throw std::invalid_argument("invalid DST type");
+  if ((type<1) || (type>4)) POCKETFFT_THROW(std::invalid_argument("invalid DST type"));
   if (util::prod(shape)==0) return;
   util::sanity_check(shape, stride_in, stride_out, data_in==data_out, axes);
   cndarr<T> ain(data_in, shape, stride_in);
@@ -3539,6 +3805,48 @@ template<typename T> void r2r_genuine_hartley(const shape_t &shape,
     }
   }
 
+template<typename T> void r2r_separable_fht(const shape_t &shape,
+  const stride_t &stride_in, const stride_t &stride_out, const shape_t &axes,
+  const T *data_in, T *data_out, T fct, size_t nthreads=1)
+  {
+  if (util::prod(shape)==0) return;
+  util::sanity_check(shape, stride_in, stride_out, data_in==data_out, axes);
+  cndarr<T> ain(data_in, shape, stride_in);
+  ndarr<T> aout(data_out, shape, stride_out);
+  general_nd<pocketfft_r<T>>(ain, aout, axes, fct, nthreads, ExecFHT{},
+    false);
+  }
+
+template<typename T> void r2r_genuine_fht(const shape_t &shape,
+  const stride_t &stride_in, const stride_t &stride_out, const shape_t &axes,
+  const T *data_in, T *data_out, T fct, size_t nthreads=1)
+  {
+  if (util::prod(shape)==0) return;
+  if (axes.size()==1)
+    return r2r_separable_fht(shape, stride_in, stride_out, axes, data_in,
+      data_out, fct, nthreads);
+  util::sanity_check(shape, stride_in, stride_out, data_in==data_out, axes);
+  shape_t tshp(shape);
+  tshp[axes.back()] = tshp[axes.back()]/2+1;
+  arr<std::complex<T>> tdata(util::prod(tshp));
+  stride_t tstride(shape.size());
+  tstride.back()=sizeof(std::complex<T>);
+  for (size_t i=tstride.size()-1; i>0; --i)
+    tstride[i-1]=tstride[i]*ptrdiff_t(tshp[i]);
+  r2c(shape, stride_in, tstride, axes, true, data_in, tdata.data(), fct, nthreads);
+  cndarr<cmplx<T>> atmp(tdata.data(), tshp, tstride);
+  ndarr<T> aout(data_out, shape, stride_out);
+  simple_iter iin(atmp);
+  rev_iter iout(aout, axes);
+  while(iin.remaining()>0)
+    {
+    auto v = atmp[iin.ofs()];
+    aout[iout.ofs()] = v.r-v.i;
+    aout[iout.rev_ofs()] = v.r+v.i;
+    iin.advance(); iout.advance();
+    }
+  }
+
 } // namespace detail
 
 using detail::FORWARD;
@@ -3551,6 +3859,8 @@ using detail::r2c;
 using detail::r2r_fftpack;
 using detail::r2r_separable_hartley;
 using detail::r2r_genuine_hartley;
+using detail::r2r_separable_fht;
+using detail::r2r_genuine_fht;
 using detail::dct;
 using detail::dst;
 

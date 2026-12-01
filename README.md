@@ -35,7 +35,7 @@ Twiddle factor computation:
 
 - making use of symmetries to reduce number of sin/cos evaluations
 - all angles are reduced to the range `[0; pi/4]` for higher accuracy
-- if `n` sin/cos pairs are required, the trogonometric functions are only called
+- if `n` sin/cos pairs are required, the trigonometric functions are only called
   `2*sqrt(n)` times; the remaining values are obtained by evaluating the
   angle addition theorems in a numerically accurate way.
 
@@ -82,6 +82,18 @@ POCKETFFT_NO_MULTITHREADING:\
 if defined, multi-threading will be disabled.\
 Default: undefined
 
+POCKETFFT_NO_EXCEPTIONS:\
+if defined, exception handling is disabled: error conditions that would\
+normally throw an exception (invalid arguments, allocation failure,\
+internal consistency errors) instead print a diagnostic message to\
+stderr and call abort(). This allows using pocketfft in programs that\
+are compiled with exception handling disabled (e.g. -fno-exceptions).\
+Default: undefined
+
+POCKETFFT_NAMESPACE:\
+if defined, this name will be used as the namespace enclosing all of
+the pocketfft functionality.\
+if undefined, "pocketfft" will be used.
 
 Programming interface
 =====================
@@ -204,7 +216,10 @@ template<typename T> void r2r_fftpack(const shape_t &shape,
 /* For every requested axis, this function carries out a forward Fourier
    transform, and the real and imaginary parts of the result are added before
    the next axis is processed.
-   This is analogous to FFTW's implementation of the Hartley transform. */
+
+   NOTE: this function inadvertently follows an unusual convention
+   for real and imaginary parts and is only kept for backwards compatibility.
+   Please use r2r_separable_fht() instead. */
 template<typename T> void r2r_separable_hartley(const shape_t &shape,
   const stride_t &stride_in, const stride_t &stride_out, const shape_t &axes,
   const T *data_in, T *data_out, T fct, size_t nthreads=1);
@@ -217,7 +232,31 @@ template<typename T> void r2r_separable_hartley(const shape_t &shape,
 
    NOTE: This function allocates temporary working space with a size
    comparable to the input array. */
+
+   NOTE: this function inadvertently follows an unusual convention
+   for real and imaginary parts and is only kept for backwards compatibility.
+   Please use r2r_genuine_fht() instead. */
 template<typename T> void r2r_genuine_hartley(const shape_t &shape,
+  const stride_t &stride_in, const stride_t &stride_out, const shape_t &axes,
+  const T *data_in, T *data_out, T fct, size_t nthreads=1);
+
+/* For every requested axis, this function carries out a forward Fourier
+   transform, and "re(x)-im(x)" is computed from that before
+   the next axis is processed.
+   This is analogous to FFTW's implementation of the Hartley transform. */
+template<typename T> void r2r_separable_fht(const shape_t &shape,
+  const stride_t &stride_in, const stride_t &stride_out, const shape_t &axes,
+  const T *data_in, T *data_out, T fct, size_t nthreads=1);
+
+/* This function carries out a full forward Fourier transform over the
+   requested axes, and "re(x)-im(x)" of the result is stored in the output
+   array. For a single transformed axis, this is identical to
+   `r2r_separable_fht`, but when transforming multiple axes, the results
+   are different.
+
+   NOTE: This function allocates temporary working space with a size
+   comparable to the input array. */
+template<typename T> void r2r_genuine_fht(const shape_t &shape,
   const stride_t &stride_in, const stride_t &stride_out, const shape_t &axes,
   const T *data_in, T *data_out, T fct, size_t nthreads=1);
 
@@ -236,8 +275,8 @@ template<typename T> void dct(const shape_t &shape,
 /* if ortho==true, the transform is made orthogonal by these additional steps
    in every 1D sub-transform:
    Type 1 : nothing
-   Type 2 : divide first output value by sqrt(2)
-   Type 3 : multiply first input value by sqrt(2)
+   Type 2 : divide last output value by sqrt(2)
+   Type 3 : multiply last input value by sqrt(2)
    Type 4 : nothing */
 template<typename T> void dst(const shape_t &shape,
   const stride_t &stride_in, const stride_t &stride_out, const shape_t &axes,
